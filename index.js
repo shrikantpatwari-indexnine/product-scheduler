@@ -76,7 +76,7 @@ async function bootstrap() {
 
   // 3. Define the product synchronization agenda job
   agenda.define('sync-products-job', async (job) => {
-    console.log('🔄 Executing product sync job...', job);
+    console.log('🔄 Executing product sync job...');
     try {
       await syncProducts();
     } catch (error) {
