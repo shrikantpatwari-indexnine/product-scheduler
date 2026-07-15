@@ -1,0 +1,14 @@
+// Jest Snapshot v1, https://jestjs.io/docs/snapshot-testing
+
+exports[`Product Sync Scheduler (real MongoDB + real Agenda) Bootstrap and Scheduling Lifecycle should match the snapshot of the scheduled sync-products-job 1`] = `
+[
+  {
+    "data": null,
+    "name": "sync-products-job",
+    "priority": 0,
+    "repeatInterval": "1 minutes",
+    "repeatTime": null,
+    "type": "single",
+  },
+]
+`;

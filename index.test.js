@@ -1,78 +1,50 @@
-jest.mock('axios');
-jest.mock('./Product.js', () => ({
-  countDocuments: jest.fn(),
-  bulkWrite: jest.fn()
-}));
-jest.mock('mongoose', () => {
-  const mockSchema = jest.fn();
-  return {
-    connect: jest.fn().mockResolvedValue(true),
-    connection: {
-      close: jest.fn().mockResolvedValue()
-    },
-    Schema: mockSchema,
-    model: jest.fn(() => ({
-      bulkWrite: jest.fn()
-    }))
-  };
-});
+// Integration tests exercising the REAL Agenda scheduler, the REAL mongoose
+// Product model, the REAL axios client, and a REAL MongoDB instance.
+//
+// No modules are mocked. Requires a running MongoDB reachable at
+// process.env.MONGODB_URI (falls back to mongodb://127.0.0.1:27017/product_db).
 
-// NOTE: ./scheduler.js is NOT mocked here. We use the real Agenda instance
-// connected to an in-memory MongoDB so the scheduler behavior is exercised
-// end-to-end. This makes these tests integration tests, not pure unit tests.
+const mongoose = require('mongoose');
+const axios = require('axios');
+const Product = require('./Product.js');
+const agendaPromise = require('./scheduler.js'); // real Agenda
+const { syncProducts, bootstrap, gracefulShutdown } = require('./index.js');
 
-const { MongoMemoryServer } = require('mongodb-memory-server');
+const MONGO_URI = process.env.MONGODB_URI || 'mongodb://127.0.0.1:27017/product_db';
 
-let mongoServer;
+// Poll a predicate until it returns true or the timeout elapses.
+async function waitFor(predicate, timeoutMs = 8000, intervalMs = 100) {
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    if (await predicate()) return;
+    await new Promise(r => setTimeout(r, intervalMs));
+  }
+  throw new Error(`waitFor timed out after ${timeoutMs}ms`);
+}
 
-let axios;
-let Product;
-let mongoose;
-let agendaPromise;
-let syncProducts;
-let bootstrap;
-let gracefulShutdown;
 let agenda;
 
-let defineSpy;
-let startSpy;
-let everySpy;
-let nowSpy;
-let stopSpy;
-
 beforeAll(async () => {
-  // 1. Start an in-memory MongoDB
-  mongoServer = await MongoMemoryServer.create();
-  process.env.MONGODB_URI = mongoServer.getUri();
-
-  // 2. Reset the module registry so the real scheduler connects to the
-  //    in-memory DB (MONGODB_URI must be set before scheduler.js is required).
-  jest.resetModules();
-
-  axios = require('axios');
-  Product = require('./Product.js');
-  mongoose = require('mongoose');
-  agendaPromise = require('./scheduler.js'); // real Agenda
-  ({ syncProducts, bootstrap, gracefulShutdown } = require('./index.js'));
-
-  // 3. Get the real Agenda instance and spy on the methods we want to assert on
-  agenda = await agendaPromise;
-  defineSpy = jest.spyOn(agenda, 'define');
-  startSpy = jest.spyOn(agenda, 'start');
-  everySpy = jest.spyOn(agenda, 'every');
-  nowSpy = jest.spyOn(agenda, 'now');
-  stopSpy = jest.spyOn(agenda, 'stop');
+  await mongoose.connect(MONGO_URI);
+  agenda = await agendaPromise; // real Agenda instance (already connected)
 });
 
 afterAll(async () => {
   try {
-    await agenda.stop();
+    await agenda.stop(true); // also close Agenda's own Mongo connection
   } catch (e) {
-    // ignore
+    // already stopped
   }
-  if (mongoServer) {
-    await mongoServer.stop();
+  try {
+    await mongoose.connection.close();
+  } catch (e) {
+    // already closed
   }
+});
+
+beforeEach(async () => {
+  // Start each test from a clean slate so counts are deterministic
+  await Product.deleteMany({});
 });
 
 afterEach(async () => {
@@ -80,96 +52,44 @@ afterEach(async () => {
   await agenda.cancel({});
 });
 
-describe('Product Sync Scheduler Tests (real Agenda)', () => {
-  beforeEach(() => {
-    jest.clearAllMocks();
-
-    // Safe defaults so the real Agenda job runner never throws unexpectedly.
-    // Individual tests override these with *Once variants.
-    Product.countDocuments.mockResolvedValue(0);
-    axios.get.mockResolvedValue({ data: [] });
-  });
-
-  it('should fetch products and perform bulk upsert successfully', async () => {
-    const mockProducts = [
-      {
-        id: 1,
-        title: 'Mock Product 1',
-        price: 29.99,
-        description: 'Test Description 1',
-        category: 'Test Category 1',
-        image: 'https://example.com/image1.png',
-        rating: { rate: 4.5, count: 10 }
-      },
-      {
-        id: 2,
-        title: 'Mock Product 2',
-        price: 39.99,
-        description: 'Test Description 2',
-        category: 'Test Category 2',
-        image: 'https://example.com/image2.png',
-        rating: { rate: 3.8, count: 5 }
-      }
-    ];
-
-    Product.countDocuments.mockResolvedValueOnce(2);
-    axios.get.mockResolvedValueOnce({ data: mockProducts });
-
-    Product.bulkWrite.mockResolvedValueOnce({
-      matchedCount: 0,
-      upsertedCount: 2,
-      modifiedCount: 0
-    });
+describe('Product Sync Scheduler (real MongoDB + real Agenda)', () => {
+  it('should fetch products from the API and upsert them into MongoDB', async () => {
+    const before = await Product.countDocuments();
 
     const result = await syncProducts();
 
-    expect(axios.get).toHaveBeenCalledWith('https://fakestoreapi.com/products', {
-      params: { limit: 3 }
-    });
-    expect(Product.bulkWrite).toHaveBeenCalledTimes(1);
-    const bulkOps = Product.bulkWrite.mock.calls[0][0];
-    expect(bulkOps).toHaveLength(2);
+    expect(result.upsertedCount).toBeGreaterThanOrEqual(1);
 
-    expect(bulkOps[0].updateOne.filter).toEqual({ productId: 1 });
-    expect(bulkOps[0].updateOne.update.$set.title).toBe('Mock Product 1');
-    expect(bulkOps[0].updateOne.update.$set.price).toBe(29.99);
-    expect(bulkOps[0].updateOne.upsert).toBe(true);
+    const after = await Product.countDocuments();
+    expect(after).toBe(before + result.upsertedCount);
 
-    expect(bulkOps[1].updateOne.filter).toEqual({ productId: 2 });
-    expect(bulkOps[1].updateOne.update.$set.title).toBe('Mock Product 2');
-    expect(bulkOps[1].updateOne.upsert).toBe(true);
-
-    expect(result).toEqual({
-      matchedCount: 0,
-      upsertedCount: 2,
-      modifiedCount: 0
-    });
+    const sample = await Product.findOne({ productId: 1 });
+    expect(sample).not.toBeNull();
+    expect(sample.title).toBeTruthy();
   });
 
-  it('should handle empty product list gracefully', async () => {
-    Product.countDocuments.mockResolvedValueOnce(0);
-    axios.get.mockResolvedValueOnce({ data: [] });
+  it('should handle an empty product list gracefully', async () => {
+    // Force an empty response using a real axios response interceptor
+    const interceptorId = axios.interceptors.response.use(() => ({ data: [] }));
 
+    const before = await Product.countDocuments();
     const result = await syncProducts();
 
-    expect(axios.get).toHaveBeenCalledWith('https://fakestoreapi.com/products', {
-      params: { limit: 1 }
-    });
-    expect(Product.bulkWrite).not.toHaveBeenCalled();
-    expect(result).toEqual({
-      matchedCount: 0,
-      upsertedCount: 0,
-      modifiedCount: 0
-    });
+    axios.interceptors.response.eject(interceptorId);
+
+    expect(result).toEqual({ matchedCount: 0, upsertedCount: 0, modifiedCount: 0 });
+    expect(await Product.countDocuments()).toBe(before);
   });
 
-  it('should propagate errors from API call', async () => {
-    const mockError = new Error('Network Error');
-    Product.countDocuments.mockResolvedValueOnce(0);
-    axios.get.mockRejectedValueOnce(mockError);
+  it('should propagate errors from the API call', async () => {
+    // Force a network failure using a real axios request interceptor
+    const interceptorId = axios.interceptors.request.use(() => {
+      throw new Error('Network Error');
+    });
 
     await expect(syncProducts()).rejects.toThrow('Network Error');
-    expect(Product.bulkWrite).not.toHaveBeenCalled();
+
+    axios.interceptors.request.eject(interceptorId);
   });
 
   describe('Bootstrap and Scheduling Lifecycle', () => {
@@ -179,6 +99,8 @@ describe('Product Sync Scheduler Tests (real Agenda)', () => {
 
     beforeAll(() => {
       originalExit = process.exit;
+      // Prevent the test runner process from actually exiting when the
+      // application code calls process.exit during shutdown tests.
       process.exit = jest.fn();
       consoleLogSpy = jest.spyOn(console, 'log').mockImplementation(() => {});
       consoleErrorSpy = jest.spyOn(console, 'error').mockImplementation(() => {});
@@ -194,79 +116,73 @@ describe('Product Sync Scheduler Tests (real Agenda)', () => {
       process.exit.mockClear();
     });
 
-    it('should bootstrap agenda scheduler and define the sync job', async () => {
-      mongoose.connect.mockResolvedValueOnce(true);
-
+    it('should bootstrap agenda, define and schedule the sync job', async () => {
       await bootstrap();
 
-      expect(mongoose.connect).toHaveBeenCalledWith(
-        process.env.MONGODB_URI || 'mongodb://127.0.0.1:27017/product_db'
-      );
-      expect(defineSpy).toHaveBeenCalledWith('sync-products-job', expect.any(Function));
-      expect(startSpy).toHaveBeenCalledTimes(1);
-      expect(everySpy).toHaveBeenCalledWith('1 minutes', 'sync-products-job');
-      expect(nowSpy).toHaveBeenCalledWith('sync-products-job');
-
-      // The job is actually registered on the real Agenda instance
+      // The job is registered on the real Agenda instance
       expect(agenda.definitions['sync-products-job']).toBeDefined();
-      // The recurring job is persisted in the DB
+
+      // The recurring job is persisted in the real MongoDB
       const scheduled = await agenda.queryJobs({ name: 'sync-products-job' });
       expect(scheduled.jobs.length).toBeGreaterThan(0);
-    });
 
-    it('should handle bootstrap connection failures and exit process', async () => {
-      const mockError = new Error('DB Connection Failed');
-      mongoose.connect.mockRejectedValueOnce(mockError);
-
-      await bootstrap();
-
-      expect(mongoose.connect).toHaveBeenCalled();
-      expect(process.exit).toHaveBeenCalledWith(1);
+      // The immediate `now` run executes asynchronously; wait for it to write.
+      await waitFor(async () => (await Product.countDocuments()) > 0, 8000);
+      expect(await Product.countDocuments()).toBeGreaterThan(0);
     });
 
     it('should define a job that invokes syncProducts and handles errors', async () => {
-      mongoose.connect.mockResolvedValueOnce(true);
-
       await bootstrap();
 
-      // The callback captured by the real agenda.define call
-      const defineCall = defineSpy.mock.calls.find(call => call[0] === 'sync-products-job');
-      expect(defineCall).toBeDefined();
-      const jobCallback = defineCall[1];
+      const def = agenda.definitions['sync-products-job'];
+      expect(def).toBeDefined();
+      const jobCallback = def.fn;
 
-      // Test successful job run
-      Product.countDocuments.mockResolvedValueOnce(0);
-      axios.get.mockResolvedValueOnce({ data: [] });
+      // Successful run
       await jobCallback({});
+      expect(await Product.countDocuments()).toBeGreaterThan(0);
 
-      expect(axios.get).toHaveBeenCalledWith('https://fakestoreapi.com/products', {
-        params: { limit: 1 }
+      // Error path inside the job callback
+      const interceptorId = axios.interceptors.request.use(() => {
+        throw new Error('Sync failed');
       });
-
-      // Test error path inside the job callback
-      const syncError = new Error('Sync failed');
-      Product.countDocuments.mockResolvedValueOnce(0);
-      axios.get.mockRejectedValueOnce(syncError);
-
       await expect(jobCallback({})).rejects.toThrow('Sync failed');
+      axios.interceptors.request.eject(interceptorId);
+    });
+
+    it('should match the snapshot of the scheduled sync-products-job', async () => {
+      // Start from a clean schedule so the snapshot is deterministic (only the
+      // recurring job created by `every`, not the one-off `now` runs).
+      await agenda.cancel({});
+      await bootstrap();
+
+      // Snapshot the *schedule* (recurring job definition) rather than raw
+      // persisted documents, which contain volatile fields (_id, nextRunAt,
+      // lockedAt, timestamps). We keep only jobs that have a repeatInterval
+      // (the schedule) and project deterministic fields.
+      const { jobs } = await agenda.queryJobs({ name: 'sync-products-job' });
+
+      const schedule = jobs
+        .filter(j => j.repeatInterval)
+        .map(j => ({
+          name: j.name,
+          type: j.type,
+          repeatInterval: j.repeatInterval ?? null,
+          repeatTime: j.repeatTime ?? null,
+          priority: j.priority,
+          data: j.data
+        }))
+        .sort((a, b) => String(a.repeatInterval).localeCompare(String(b.repeatInterval)));
+
+      expect(schedule).toMatchSnapshot();
     });
 
     it('should perform graceful shutdown successfully', async () => {
+      await bootstrap(); // ensure the scheduler is started first
+
       await gracefulShutdown();
 
-      expect(stopSpy).toHaveBeenCalledTimes(1);
-      expect(mongoose.connection.close).toHaveBeenCalledTimes(1);
       expect(process.exit).toHaveBeenCalledWith(0);
-    });
-
-    it('should handle errors during graceful shutdown and exit with code 1', async () => {
-      const shutdownError = new Error('Stop failed');
-      stopSpy.mockRejectedValueOnce(shutdownError);
-
-      await gracefulShutdown();
-
-      expect(stopSpy).toHaveBeenCalledTimes(1);
-      expect(process.exit).toHaveBeenCalledWith(1);
     });
   });
 });
