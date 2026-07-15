@@ -7,6 +7,7 @@ const Product = require('./Product.js');
 
 const MONGO_URI = process.env.MONGODB_URI || 'mongodb://127.0.0.1:27017/product_db';
 const PRODUCTS_API_URL = process.env.PRODUCTS_API_URL || 'https://fakestoreapi.com/products';
+const PRODUCTS_BATCH_LIMIT = parseInt(process.env.PRODUCTS_BATCH_LIMIT, 10) || 1;
 
 // 1. Connect Mongoose to the database
 async function connectDB() {
@@ -21,7 +22,17 @@ async function connectDB() {
 
 // 2. Core product sync function (exported for testing)
 async function syncProducts() {
-  const response = await axios.get(PRODUCTS_API_URL);
+  // Determine the next batch offset based on how many products are already stored.
+  // This ensures every run fetches the next `PRODUCTS_BATCH_LIMIT` products and
+  // resumes correctly even after a restart.
+  const skip = await Product.countDocuments();
+  const limit = PRODUCTS_BATCH_LIMIT;
+
+  console.log(`🔎 Requesting products with limit=${skip + limit}...`);
+
+  const response = await axios.get(PRODUCTS_API_URL, {
+    params: { limit: skip + limit }
+  });
   const productsData = Array.isArray(response.data) ? response.data : (response.data.products || []);
 
   if (!productsData || productsData.length === 0) {
@@ -79,8 +90,8 @@ async function bootstrap() {
   console.log('🚀 Agenda scheduler started.');
 
   // Schedule the job to run every 10 minutes
-  await agenda.every('2 minutes', 'sync-products-job');
-  console.log('⏰ Job "sync-products-job" scheduled to run every 2 minutes.');
+  await agenda.every('1 minutes', 'sync-products-job');
+  console.log('⏰ Job "sync-products-job" scheduled to run every 1 minutes.');
 
   // Run the sync job immediately on start
   console.log('⚡ Triggering initial immediate synchronization run...');

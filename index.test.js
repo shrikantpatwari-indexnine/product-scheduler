@@ -1,5 +1,8 @@
 jest.mock('axios');
-jest.mock('./Product.js');
+jest.mock('./Product.js', () => ({
+  countDocuments: jest.fn(),
+  bulkWrite: jest.fn()
+}));
 jest.mock('./scheduler.js', () => {
   return Promise.resolve({
     define: jest.fn(),
@@ -57,6 +60,7 @@ describe('Product Sync Scheduler Unit Tests', () => {
       }
     ];
 
+    Product.countDocuments.mockResolvedValueOnce(2);
     axios.get.mockResolvedValueOnce({ data: mockProducts });
 
     Product.bulkWrite.mockResolvedValueOnce({
@@ -67,7 +71,9 @@ describe('Product Sync Scheduler Unit Tests', () => {
 
     const result = await syncProducts();
 
-    expect(axios.get).toHaveBeenCalledWith('https://fakestoreapi.com/products');
+    expect(axios.get).toHaveBeenCalledWith('https://fakestoreapi.com/products', {
+      params: { limit: 3 }
+    });
     expect(Product.bulkWrite).toHaveBeenCalledTimes(1);
     const bulkOps = Product.bulkWrite.mock.calls[0][0];
     expect(bulkOps).toHaveLength(2);
@@ -89,11 +95,14 @@ describe('Product Sync Scheduler Unit Tests', () => {
   });
 
   it('should handle empty product list gracefully', async () => {
+    Product.countDocuments.mockResolvedValueOnce(0);
     axios.get.mockResolvedValueOnce({ data: [] });
 
     const result = await syncProducts();
 
-    expect(axios.get).toHaveBeenCalledWith('https://fakestoreapi.com/products');
+    expect(axios.get).toHaveBeenCalledWith('https://fakestoreapi.com/products', {
+      params: { limit: 1 }
+    });
     expect(Product.bulkWrite).not.toHaveBeenCalled();
     expect(result).toEqual({
       matchedCount: 0,
@@ -104,6 +113,7 @@ describe('Product Sync Scheduler Unit Tests', () => {
 
   it('should propagate errors from API call', async () => {
     const mockError = new Error('Network Error');
+    Product.countDocuments.mockResolvedValueOnce(0);
     axios.get.mockRejectedValueOnce(mockError);
 
     await expect(syncProducts()).rejects.toThrow('Network Error');
@@ -143,7 +153,7 @@ describe('Product Sync Scheduler Unit Tests', () => {
       );
       expect(agenda.define).toHaveBeenCalledWith('sync-products-job', expect.any(Function));
       expect(agenda.start).toHaveBeenCalledTimes(1);
-      expect(agenda.every).toHaveBeenCalledWith('2 minutes', 'sync-products-job');
+      expect(agenda.every).toHaveBeenCalledWith('1 minutes', 'sync-products-job');
       expect(agenda.now).toHaveBeenCalledWith('sync-products-job');
     });
 
@@ -169,13 +179,17 @@ describe('Product Sync Scheduler Unit Tests', () => {
       const jobCallback = defineCall[1];
 
       // Test successful job run
+      Product.countDocuments.mockResolvedValueOnce(0);
       axios.get.mockResolvedValueOnce({ data: [] });
       await jobCallback({});
 
-      expect(axios.get).toHaveBeenCalledWith('https://fakestoreapi.com/products');
+      expect(axios.get).toHaveBeenCalledWith('https://fakestoreapi.com/products', {
+        params: { limit: 1 }
+      });
 
       // Test error path inside the job callback
       const syncError = new Error('Sync failed');
+      Product.countDocuments.mockResolvedValueOnce(0);
       axios.get.mockRejectedValueOnce(syncError);
 
       await expect(jobCallback({})).rejects.toThrow('Sync failed');
