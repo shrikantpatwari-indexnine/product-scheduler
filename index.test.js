@@ -3,22 +3,12 @@ jest.mock('./Product.js', () => ({
   countDocuments: jest.fn(),
   bulkWrite: jest.fn()
 }));
-jest.mock('./scheduler.js', () => {
-  return Promise.resolve({
-    define: jest.fn(),
-    start: jest.fn(),
-    every: jest.fn(),
-    now: jest.fn(),
-    on: jest.fn(),
-    stop: jest.fn()
-  });
-});
 jest.mock('mongoose', () => {
   const mockSchema = jest.fn();
   return {
-    connect: jest.fn(),
+    connect: jest.fn().mockResolvedValue(true),
     connection: {
-      close: jest.fn()
+      close: jest.fn().mockResolvedValue()
     },
     Schema: mockSchema,
     model: jest.fn(() => ({
@@ -27,15 +17,77 @@ jest.mock('mongoose', () => {
   };
 });
 
-const axios = require('axios');
-const Product = require('./Product.js');
-const mongoose = require('mongoose');
-const agendaPromise = require('./scheduler.js');
-const { syncProducts, bootstrap, gracefulShutdown } = require('./index.js');
+// NOTE: ./scheduler.js is NOT mocked here. We use the real Agenda instance
+// connected to an in-memory MongoDB so the scheduler behavior is exercised
+// end-to-end. This makes these tests integration tests, not pure unit tests.
 
-describe('Product Sync Scheduler Unit Tests', () => {
+const { MongoMemoryServer } = require('mongodb-memory-server');
+
+let mongoServer;
+
+let axios;
+let Product;
+let mongoose;
+let agendaPromise;
+let syncProducts;
+let bootstrap;
+let gracefulShutdown;
+let agenda;
+
+let defineSpy;
+let startSpy;
+let everySpy;
+let nowSpy;
+let stopSpy;
+
+beforeAll(async () => {
+  // 1. Start an in-memory MongoDB
+  mongoServer = await MongoMemoryServer.create();
+  process.env.MONGODB_URI = mongoServer.getUri();
+
+  // 2. Reset the module registry so the real scheduler connects to the
+  //    in-memory DB (MONGODB_URI must be set before scheduler.js is required).
+  jest.resetModules();
+
+  axios = require('axios');
+  Product = require('./Product.js');
+  mongoose = require('mongoose');
+  agendaPromise = require('./scheduler.js'); // real Agenda
+  ({ syncProducts, bootstrap, gracefulShutdown } = require('./index.js'));
+
+  // 3. Get the real Agenda instance and spy on the methods we want to assert on
+  agenda = await agendaPromise;
+  defineSpy = jest.spyOn(agenda, 'define');
+  startSpy = jest.spyOn(agenda, 'start');
+  everySpy = jest.spyOn(agenda, 'every');
+  nowSpy = jest.spyOn(agenda, 'now');
+  stopSpy = jest.spyOn(agenda, 'stop');
+});
+
+afterAll(async () => {
+  try {
+    await agenda.stop();
+  } catch (e) {
+    // ignore
+  }
+  if (mongoServer) {
+    await mongoServer.stop();
+  }
+});
+
+afterEach(async () => {
+  // Remove any scheduled/running jobs so tests stay isolated
+  await agenda.cancel({});
+});
+
+describe('Product Sync Scheduler Tests (real Agenda)', () => {
   beforeEach(() => {
     jest.clearAllMocks();
+
+    // Safe defaults so the real Agenda job runner never throws unexpectedly.
+    // Individual tests override these with *Once variants.
+    Product.countDocuments.mockResolvedValue(0);
+    axios.get.mockResolvedValue({ data: [] });
   });
 
   it('should fetch products and perform bulk upsert successfully', async () => {
@@ -144,17 +196,22 @@ describe('Product Sync Scheduler Unit Tests', () => {
 
     it('should bootstrap agenda scheduler and define the sync job', async () => {
       mongoose.connect.mockResolvedValueOnce(true);
-      const agenda = await agendaPromise;
 
       await bootstrap();
 
       expect(mongoose.connect).toHaveBeenCalledWith(
         process.env.MONGODB_URI || 'mongodb://127.0.0.1:27017/product_db'
       );
-      expect(agenda.define).toHaveBeenCalledWith('sync-products-job', expect.any(Function));
-      expect(agenda.start).toHaveBeenCalledTimes(1);
-      expect(agenda.every).toHaveBeenCalledWith('1 minutes', 'sync-products-job');
-      expect(agenda.now).toHaveBeenCalledWith('sync-products-job');
+      expect(defineSpy).toHaveBeenCalledWith('sync-products-job', expect.any(Function));
+      expect(startSpy).toHaveBeenCalledTimes(1);
+      expect(everySpy).toHaveBeenCalledWith('1 minutes', 'sync-products-job');
+      expect(nowSpy).toHaveBeenCalledWith('sync-products-job');
+
+      // The job is actually registered on the real Agenda instance
+      expect(agenda.definitions['sync-products-job']).toBeDefined();
+      // The recurring job is persisted in the DB
+      const scheduled = await agenda.queryJobs({ name: 'sync-products-job' });
+      expect(scheduled.jobs.length).toBeGreaterThan(0);
     });
 
     it('should handle bootstrap connection failures and exit process', async () => {
@@ -169,12 +226,11 @@ describe('Product Sync Scheduler Unit Tests', () => {
 
     it('should define a job that invokes syncProducts and handles errors', async () => {
       mongoose.connect.mockResolvedValueOnce(true);
-      const agenda = await agendaPromise;
 
       await bootstrap();
 
-      // Find the callback passed to agenda.define
-      const defineCall = agenda.define.mock.calls.find(call => call[0] === 'sync-products-job');
+      // The callback captured by the real agenda.define call
+      const defineCall = defineSpy.mock.calls.find(call => call[0] === 'sync-products-job');
       expect(defineCall).toBeDefined();
       const jobCallback = defineCall[1];
 
@@ -196,25 +252,20 @@ describe('Product Sync Scheduler Unit Tests', () => {
     });
 
     it('should perform graceful shutdown successfully', async () => {
-      const agenda = await agendaPromise;
-      agenda.stop.mockResolvedValueOnce();
-      mongoose.connection.close.mockResolvedValueOnce();
-
       await gracefulShutdown();
 
-      expect(agenda.stop).toHaveBeenCalledTimes(1);
+      expect(stopSpy).toHaveBeenCalledTimes(1);
       expect(mongoose.connection.close).toHaveBeenCalledTimes(1);
       expect(process.exit).toHaveBeenCalledWith(0);
     });
 
     it('should handle errors during graceful shutdown and exit with code 1', async () => {
-      const agenda = await agendaPromise;
       const shutdownError = new Error('Stop failed');
-      agenda.stop.mockRejectedValueOnce(shutdownError);
+      stopSpy.mockRejectedValueOnce(shutdownError);
 
       await gracefulShutdown();
 
-      expect(agenda.stop).toHaveBeenCalledTimes(1);
+      expect(stopSpy).toHaveBeenCalledTimes(1);
       expect(process.exit).toHaveBeenCalledWith(1);
     });
   });
