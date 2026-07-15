@@ -1,0 +1,22 @@
+{
+  "name": "product-scheduler",
+  "version": "1.0.0",
+  "description": "",
+  "main": "index.js",
+  "scripts": {
+    "test": "jest"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "dependencies": {
+    "@agendajs/mongo-backend": "^4.0.2",
+    "agenda": "^6.2.5",
+    "axios": "^1.18.1",
+    "dotenv": "^17.4.2",
+    "mongoose": "^9.7.4"
+  },
+  "devDependencies": {
+    "jest": "^30.4.2"
+  }
+}
