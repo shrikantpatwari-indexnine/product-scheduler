@@ -30,16 +30,23 @@ beforeAll(async () => {
 });
 
 afterAll(async () => {
+  // stop(true) stops the processor and closes Agenda's own (owned) Mongo
+  // connection. The graceful-shutdown test may have already stopped Agenda, so
+  // this can be a no-op — hence the try/catch.
   try {
-    await agenda.stop(true); // also close Agenda's own Mongo connection
+    await agenda.stop(true);
   } catch (e) {
-    // already stopped
+    // already stopped / connection already closed
   }
   try {
     await mongoose.connection.close();
   } catch (e) {
     // already closed
   }
+  // NOTE: agenda@6 + @agendajs/mongo-backend leak internal timers/sockets across
+  // repeated agenda.start() cycles (each bootstrap() call spins up a new
+  // JobProcessor); those handles survive stop(true). The test script therefore
+  // runs Jest with --forceExit so the run terminates instead of hanging.
 });
 
 beforeEach(async () => {
@@ -102,8 +109,8 @@ describe('Product Sync Scheduler (real MongoDB + real Agenda)', () => {
       // Prevent the test runner process from actually exiting when the
       // application code calls process.exit during shutdown tests.
       process.exit = jest.fn();
-      consoleLogSpy = jest.spyOn(console, 'log').mockImplementation(() => {});
-      consoleErrorSpy = jest.spyOn(console, 'error').mockImplementation(() => {});
+      consoleLogSpy = jest.spyOn(console, 'log').mockImplementation(() => { });
+      consoleErrorSpy = jest.spyOn(console, 'error').mockImplementation(() => { });
     });
 
     afterAll(() => {
@@ -114,6 +121,21 @@ describe('Product Sync Scheduler (real MongoDB + real Agenda)', () => {
 
     beforeEach(() => {
       process.exit.mockClear();
+    });
+
+    afterEach(async () => {
+      // bootstrap() starts the Agenda processor and fires a fire-and-forget
+      // `agenda.now('sync-products-job')` run. If we don't wait for that
+      // background job here, it finishes after the test body resolves — Jest
+      // then reports "Cannot log after tests are done", and once afterAll
+      // closes Mongo the in-flight bulkWrite throws "Client must be connected".
+      // drain() waits for all running jobs to complete, then halts the
+      // processor. Keep the shared Mongo connection open for later tests.
+      try {
+        await agenda.drain({ closeConnection: false });
+      } catch (e) {
+        // processor already stopped (e.g. by the graceful-shutdown test)
+      }
     });
 
     it('should bootstrap agenda, define and schedule the sync job', async () => {
