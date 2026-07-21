@@ -7,8 +7,9 @@
 const mongoose = require('mongoose');
 const axios = require('axios');
 const Product = require('./Product.js');
-const agendaPromise = require('./scheduler.js'); // real Agenda
+const agendaPromise = require('./scheduler.js'); // real Agenda, wrapped by SafeAgenda
 const { syncProducts, bootstrap, gracefulShutdown } = require('./index.js');
+const SafeAgenda = require('./lib/SafeAgenda.js');
 
 const MONGO_URI = process.env.MONGODB_URI || 'mongodb://127.0.0.1:27017/product_db';
 
@@ -43,10 +44,19 @@ afterAll(async () => {
   } catch (e) {
     // already closed
   }
-  // NOTE: agenda@6 + @agendajs/mongo-backend leak internal timers/sockets across
-  // repeated agenda.start() cycles (each bootstrap() call spins up a new
-  // JobProcessor); those handles survive stop(true). The test script therefore
-  // runs Jest with --forceExit so the run terminates instead of hanging.
+  // NOTE: even after mongoose and agenda.stop(true) (which closes Agenda's
+  // owned MongoClient) resolve cleanly, the `mongodb` driver's own topology
+  // monitor (node_modules/mongodb/lib/sdam/{monitor,topology}.js) can leave a
+  // couple of internal Timeout handles alive, and briefly reopen one more
+  // socket several seconds later during its heartbeat. SafeAgenda (lib/SafeAgenda.js)
+  // unrefs every socket it can still see immediately after stop() -- see the
+  // assertion below -- but those specific Timeouts are scheduled via a direct
+  // reference to the `timers` module that isn't reachable/unref-able from
+  // application code without globally monkey-patching timer/socket creation,
+  // which was tried and rejected: it can unref a handle a live in-flight
+  // operation still needs, causing the process to exit mid-operation. That's
+  // strictly worse than a couple of harmless idle handles, so the test script
+  // still runs Jest with --forceExit to terminate past them.
 });
 
 beforeEach(async () => {
@@ -97,6 +107,75 @@ describe('Product Sync Scheduler (real MongoDB + real Agenda)', () => {
     await expect(syncProducts()).rejects.toThrow('Network Error');
 
     axios.interceptors.request.eject(interceptorId);
+  });
+
+  describe('SafeAgenda handle cleanup', () => {
+    // Runs before "Bootstrap and Scheduling Lifecycle" below closes the
+    // shared mongoose connection via gracefulShutdown(). Uses its own
+    // SafeAgenda instance (separate collection) rather than the shared
+    // `agenda`, so it isn't coupled to that instance's start/stop history.
+    it('unrefs sockets left open after stop() so they cannot block process exit', async () => {
+      const { MongoBackend } = await import('@agendajs/mongo-backend');
+      const testAgenda = new SafeAgenda({
+        backend: new MongoBackend({ address: MONGO_URI, collection: 'agendaJobs_safeagenda_test' }),
+        verbose: false
+      });
+
+      await testAgenda.initialize();
+      testAgenda.define('noop', async () => { });
+      await testAgenda.start();
+      await testAgenda.every('1 minute', 'noop');
+
+      // Reproduces the pattern that leaves MongoDB driver sockets open: a few
+      // now() + drain() cycles, the same shape bootstrap()'s tests exercise below.
+      for (let i = 0; i < 3; i++) {
+        await testAgenda.now('noop');
+        await testAgenda.drain({ closeConnection: false });
+      }
+
+      const socketsBeforeStop = process._getActiveHandles()
+        .filter(h => h.constructor.name === 'Socket');
+      expect(socketsBeforeStop.length).toBeGreaterThan(0);
+
+      await testAgenda.stop(true);
+
+      // Any socket still alive post-stop must be unref'd -- it can no longer
+      // hold the process open on its own, which is the actual bug this fixes.
+      const socketsAfterStop = process._getActiveHandles()
+        .filter(h => h.constructor.name === 'Socket' && !h.destroyed);
+      for (const socket of socketsAfterStop) {
+        expect(socket.hasRef()).toBe(false);
+      }
+
+      expect(testAgenda.getStats().handlesUnrefed).toBeGreaterThan(0);
+    });
+
+    // Reproduces https://github.com/agenda/agenda/issues/1786: JobProcessor's
+    // jobProcessing()/checkIfJobIsStillAlive() arm bare setTimeout()s (never
+    // stored, never unref'd, never cleared by stop()/drain()) whenever a job's
+    // repeat interval is within/around processEvery (default ~5s). A 1-second
+    // recurring job hits this reliably within a few seconds of running.
+    it('clears JobProcessor reprocess timers left behind by agenda/agenda#1786', async () => {
+      const { MongoBackend } = await import('@agendajs/mongo-backend');
+      const testAgenda = new SafeAgenda({
+        backend: new MongoBackend({ address: MONGO_URI, collection: 'agendaJobs_safeagenda_test_2' }),
+        verbose: false
+      });
+
+      await testAgenda.initialize();
+      testAgenda.define('tick', async () => { });
+      await testAgenda.start();
+      await testAgenda.every('1 second', 'tick');
+
+      // Give the 1s-interval job a few run cycles to land in the race window
+      // (nextRunAt within processEvery of "now") that arms the leaked timer.
+      await new Promise(r => setTimeout(r, 6000));
+
+      await testAgenda.cancel({});
+      await testAgenda.stop(true);
+
+      expect(testAgenda.getStats().reprocessTimersCleared).toBeGreaterThan(0);
+    }, 15000);
   });
 
   describe('Bootstrap and Scheduling Lifecycle', () => {
